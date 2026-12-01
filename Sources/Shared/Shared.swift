@@ -46,12 +46,41 @@ struct SessionState: Codable, Equatable {
     var lastTurnSeconds: Double?
     var subagents: Int = 0
     var permissionMode: String?
+    // v1.1 (all optional so older state files still decode)
+    var effort: String?
+    /// First line of Claude's last reply (Stop hook).
+    var lastMessage: String?
+    var turnTools: Int?
+    var sessionTools: Int?
+    var linesAdded: Int?
+    var linesRemoved: Int?
+    /// Claude's task list (TodoWrite, or the desktop app's plan tool).
+    var tasks: [TaskItem]?
 
     var phase: SessionPhase { SessionPhase(rawValue: state) ?? .idle }
+    var tasksDone: Int { tasks?.filter { $0.status == "completed" }.count ?? 0 }
+    var currentTask: TaskItem? { tasks?.first { $0.status == "in_progress" } }
     var projectName: String {
         guard let cwd, !cwd.isEmpty else { return "claude" }
         return (cwd as NSString).lastPathComponent
     }
+}
+
+struct TaskItem: Codable, Equatable {
+    var content: String
+    var status: String          // pending | in_progress | completed
+    var activeForm: String?     // "Building the app" (TodoWrite)
+}
+
+/// Lines added/removed by an edit: drop the common leading and trailing lines, count the rest.
+func lineDelta(old: String, new: String) -> (added: Int, removed: Int) {
+    let a = old.isEmpty ? [] : old.components(separatedBy: "\n")
+    let b = new.isEmpty ? [] : new.components(separatedBy: "\n")
+    var start = 0
+    while start < a.count && start < b.count && a[start] == b[start] { start += 1 }
+    var endA = a.count, endB = b.count
+    while endA > start && endB > start && a[endA - 1] == b[endB - 1] { endA -= 1; endB -= 1 }
+    return (endB - start, endA - start)
 }
 
 enum SessionPhase: String {

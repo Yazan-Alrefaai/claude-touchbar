@@ -18,6 +18,15 @@ struct AppConfig: Codable, Equatable {
     var commandsWidth: Double?
     /// Extra bundle ids that host Claude Code sessions (terminals/editors not in the built-in list).
     var targetApps: [String]?
+    /// Live 5h/weekly plan % from Anthropic's usage endpoint, using Claude Code's login token from the
+    /// Keychain. Off unless you turn it on (the token is never refreshed or stored by the bar).
+    var planUsageFromKeychain: Bool?
+    /// Gauges, left to right: any of "ctx", "5h", "week", "today", "cost".
+    var gauges: [String]?
+
+    static let defaultGauges = ["ctx", "5h", "week", "today", "cost"]
+    var planUsageEnabled: Bool { planUsageFromKeychain ?? false }
+    var gaugeList: [String] { (gauges ?? Self.defaultGauges).map { $0.lowercased() } }
 
     static let defaultPinned = ["/clear", "/compact", "/context", "/usage", "/model", "/resume", "/rewind", "/simplify", "/code-review"]
     static let defaultHidden = ["/exit", "/quit", "/logout", "/login"]
@@ -42,7 +51,8 @@ struct AppConfig: Codable, Equatable {
     static func writeDefaultIfMissing() {
         guard !FileManager.default.fileExists(atPath: CTBPaths.config.path) else { return }
         save(AppConfig(pinned: defaultPinned, hidden: defaultHidden, extra: [], autoSubmit: true,
-                       hideControlStrip: true, showMenuBarIcon: true, targetApps: []))
+                       hideControlStrip: true, showMenuBarIcon: true, targetApps: [],
+                       planUsageFromKeychain: false, gauges: defaultGauges))
     }
 
     static func save(_ c: AppConfig) {

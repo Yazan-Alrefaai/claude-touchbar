@@ -23,32 +23,53 @@ cat > "$TRANSCRIPT" <<EOF
 EOF
 
 fail=0
+ok() { echo "ok   $1"; }
+bad() { echo "FAIL $1"; fail=1; }
 event() { # name, extra json
-  printf '{"session_id":"%s","transcript_path":"%s","cwd":"/tmp/demo","hook_event_name":"%s"%s}' \
+  printf '{"session_id":"%s","transcript_path":"%s","cwd":"/tmp/demo","hook_event_name":"%s","effort":{"level":"max"}%s}' \
     "$SID" "$TRANSCRIPT" "$1" "${2:-}" | __CFBundleIdentifier=com.apple.Terminal "$HOOK" event
 }
-pill() { "$BAR" --snapshot | sed -n 's/^pill: //p'; }
-expect() { # label, pattern
-  local got; got=$(pill)
-  if [[ "$got" == *"$2"* ]]; then echo "ok   $1: $got"; else echo "FAIL $1: expected '*$2*', got '$got'"; fail=1; fi
+snap() { "$BAR" --snapshot; }
+expect() { # label, line prefix (pill|pill2|session|today|...), substring
+  local got; got=$(snap | grep "^$2" | head -1)
+  if [[ "$got" == *"$3"* ]]; then ok "$1: ${got:0:110}"; else bad "$1: expected '*$3*' in '$got'"; fi
 }
 
-event SessionStart ',"source":"startup","model":"claude-opus-5-5"';           expect "session start" "demo  Ready"
-event UserPromptSubmit ',"prompt":"run the tests"';                             expect "prompt"        "Thinking"
+event SessionStart ',"source":"startup","model":"claude-opus-5-5"';      expect "session start" "pill:" "] Ready"
+event UserPromptSubmit ',"prompt":"run the tests"';                        expect "prompt" "pill:" "] Thinking"
 event PreToolUse ',"tool_name":"Bash","tool_input":{"command":"npm test","description":"Run test suite"}'
-expect "bash tool" "Bash"
-pill | grep -q "Run test suite" && echo "ok   bash detail" || { echo "FAIL bash detail"; fail=1; }
-event PostToolUse ',"tool_name":"Bash"';                                        expect "after tool"    "Thinking"
+expect "bash tool" "pill:" "] Bash"
+expect "bash detail" "pill:" "Run test suite"
+event PostToolUse ',"tool_name":"Bash"';                                   expect "after tool" "pill:" "] Thinking"
 event PreToolUse ',"tool_name":"mcp__github__create_issue","tool_input":{"title":"x"}'
-expect "mcp tool" "github: create issue"
+expect "mcp tool" "pill:" "github: create issue"
 event PermissionRequest ',"tool_name":"Edit","tool_input":{"file_path":"/x/src/app.swift"}'
-expect "permission" "Needs you"
-event PostToolUse ',"tool_name":"Edit"';                                        expect "approved"      "Thinking"
-event SubagentStart ',"agent_id":"a1","agent_type":"Explore"';                 expect "subagent"      "1 agent running"
+expect "permission" "pill:" "] Needs you"
+expect "permission reason" "pill:" "Approve Edit"
+event PostToolUse ',"tool_name":"Edit"';                                   expect "approved" "pill:" "] Thinking"
+event SubagentStart ',"agent_id":"a1","agent_type":"Explore"';            expect "subagent" "pill:" "1 agent running"
 event SubagentStop ',"agent_id":"a1","agent_type":"Explore"'
-event Stop ',"last_assistant_message":"done"';                                  expect "stop"          "Done"
+
+# tasks: TodoWrite (CLI) and the desktop app's plan tool (full list, then a delta)
+event PreToolUse ',"tool_name":"TodoWrite","tool_input":{"todos":[{"content":"Plan","status":"completed","activeForm":"Planning"},{"content":"Build app","status":"in_progress","activeForm":"Building the app"},{"content":"Test","status":"pending","activeForm":"Testing"}]}'
+expect "todo progress" "pill2:" "✓1/3 Building the app"
+event PreToolUse ',"tool_name":"mcp__ccd_turn__update_plan","tool_input":{"items":[{"content":"Write code","status":"in_progress"},{"content":"Ship it","status":"pending"}]}'
+event PreToolUse ',"tool_name":"mcp__ccd_turn__update_plan","tool_input":{"advance":true}'
+expect "plan tool advance" "pill2:" "✓1/2 Ship it"
+
+# lines: heuristic for Edit input, exact counts from Claude Code's structuredPatch
+event PostToolUse ',"tool_name":"Edit","tool_input":{"file_path":"/x/a.txt","old_string":"a\nb\nc","new_string":"a\nB\nc\nd"}'
+event PostToolUse ',"tool_name":"Write","tool_input":{"file_path":"/x/b.txt","content":"x"},"tool_response":{"structuredPatch":[{"lines":["+x","+y","-z"," k"]}]}'
+expect "lines changed" "session" "lines=+5/-3"
+expect "effort" "session" "effort=max"
+expect "tool count" "session" "tools=5/"
+
+event Stop ',"last_assistant_message":"**Done.** Fixed `auth` bug\nMore text"'
+expect "stop" "pill:" "] Done"
+expect "last reply" "pill2:" "“Done. Fixed auth bug”"
 event UserPromptSubmit ',"prompt":"again"'
-event StopFailure ',"error":"rate_limit"';                                      expect "stop failure"  "Stopped  rate limit"
+event StopFailure ',"error":"rate_limit"';                                 expect "stop failure" "pill:" "] Stopped"
+expect "stop reason" "pill:" "rate limit"
 
 # Async hooks can land out of order: an older event must never overwrite a newer one.
 event UserPromptSubmit ',"prompt":"race"'
@@ -58,22 +79,27 @@ for i in $(seq 1 30); do
 done
 wait
 event Stop
-expect "after race" "Done"
+expect "after race" "pill:" "] Done"
 
-snap=$("$BAR" --snapshot)
-echo "$snap" | grep -E '^(context|today):'
-echo "$snap" | grep -q "^context: 24.0% (240k / 1.00M) source=transcript" && echo "ok   context from transcript" || { echo "FAIL context"; fail=1; }
-echo "$snap" | grep -q "^today: total=243k " && echo "ok   today tokens (deduped)" || { echo "FAIL today tokens"; fail=1; }
-echo "$snap" | grep -q "host=com.apple.Terminal" && echo "ok   host app recorded" || { echo "FAIL host"; fail=1; }
+s=$(snap)
+echo "$s" | grep -E '^(context|today):'
+echo "$s" | grep -q "^context: 24.0% (240k / 1.00M) source=transcript" && ok "context from transcript" || bad "context"
+echo "$s" | grep -q "^today: total=243k " && ok "today tokens (deduped)" || bad "today tokens"
+echo "$s" | grep -q "cost=0.27 " && ok "API value (opus 5.5 + haiku 5.5 prices)" || bad "cost"
+echo "$s" | grep -q "host=com.apple.Terminal" && ok "host app recorded" || bad "host"
 
 event SessionEnd ',"reason":"prompt_input_exit"'
-[ ! -f "$CTB_CLAUDE_DIR/touchbar/sessions/$SID.json" ] && echo "ok   session end removes state" || { echo "FAIL session end"; fail=1; }
+[ ! -f "$CTB_CLAUDE_DIR/touchbar/sessions/$SID.json" ] && ok "session end removes state" || bad "session end"
 
-# Status line tap: snapshot saved, original command still renders
+# Status line tap: snapshot saved and plan limits read
 mkdir -p "$CTB_CLAUDE_DIR/touchbar"
 printf '{"session_id":"%s","context_window":{"used_percentage":12,"context_window_size":1000000},"rate_limits":{"five_hour":{"used_percentage":37.5,"resets_at":%d}}}' \
   "$SID" $(( $(date +%s) + 3600 )) | "$HOOK" statusline
-[ -f "$CTB_CLAUDE_DIR/touchbar/statusline/$SID.json" ] && echo "ok   status line snapshot" || { echo "FAIL status line"; fail=1; }
-"$BAR" --snapshot | grep -q "^5h: 37.5%" && echo "ok   5h limit read" || { echo "FAIL 5h"; fail=1; }
+[ -f "$CTB_CLAUDE_DIR/touchbar/statusline/$SID.json" ] && ok "status line snapshot" || bad "status line"
+"$BAR" --snapshot | grep -q "^5h: 37.5%" && ok "5h limit from status line" || bad "5h"
+
+# Usage endpoint parser (fractional seconds of any length, null resets, extra windows)
+u=$(printf '{"five_hour":{"utilization":37.0,"resets_at":"2099-01-01T00:00:00.123456+00:00"},"seven_day":{"utilization":41.5,"resets_at":"2099-01-02T00:00:00+00:00"},"seven_day_opus":{"utilization":3.0,"resets_at":null},"other":null}' | "$BAR" --parse-usage)
+[[ "$u" == "5h: 37.0% resets "*"week: 41.5% resets "*"extra: opus week=3.0%" ]] && ok "usage endpoint parser: $u" || bad "usage parser: $u"
 
 exit $fail

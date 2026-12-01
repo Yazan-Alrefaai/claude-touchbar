@@ -2,7 +2,58 @@ import Foundation
 
 struct TokenTotals: Equatable {
     var input = 0, output = 0, cacheWrite = 0, cacheRead = 0, messages = 0
+    /// What these tokens would cost at API list prices (subscriptions don't pay this; it's a value gauge).
+    var cost: Double = 0
     var total: Int { input + output + cacheWrite + cacheRead }
+}
+
+/// A plan limit Claude Code ran into today (recorded in the transcript when a request is rejected).
+struct LimitHit: Equatable {
+    var type: String        // five_hour, seven_day, ...
+    var resetsAt: Date
+    var at: Date
+}
+
+struct TodayStats: Equatable {
+    var totals = TokenTotals()
+    var costBySession: [String: Double] = [:]
+    var limitHit: LimitHit?
+}
+
+/// API list prices, USD per million tokens (cache writes: 5-minute = 1.25x input, 1-hour = 2x input).
+private struct Price { let input: Double, output: Double, cacheRead: Double }
+
+private func apiPrice(_ model: String?) -> Price? {
+    guard let m = model?.lowercased(), m != "<synthetic>" else { return nil }
+    if m.contains("fable-5-2") || m.contains("mythos-5-2") { return Price(input: 8, output: 40, cacheRead: 0.20) }
+    if m.contains("fable") || m.contains("mythos") { return Price(input: 10, output: 50, cacheRead: 1.0) }
+    if m.contains("opus-5-5") { return Price(input: 4, output: 20, cacheRead: 0.20) }
+    if m.contains("opus-5") || m.contains("opus-4-8") || m.contains("opus-4-7") || m.contains("opus-4-6") || m.contains("opus-4-5") {
+        return Price(input: 5, output: 25, cacheRead: 0.50)
+    }
+    if m.contains("opus") { return Price(input: 15, output: 75, cacheRead: 1.50) }
+    if m.contains("sonnet-5-5") { return Price(input: 2, output: 10, cacheRead: 0.10) }
+    if m.contains("sonnet-5") { return Price(input: 2, output: 10, cacheRead: 0.20) }
+    if m.contains("sonnet") { return Price(input: 3, output: 15, cacheRead: 0.30) }
+    if m.contains("haiku-5-5") { return Price(input: 0.10, output: 0.50, cacheRead: 0.01) }
+    if m.contains("haiku-4-5") { return Price(input: 1, output: 5, cacheRead: 0.10) }
+    if m.contains("haiku") { return Price(input: 0.80, output: 4, cacheRead: 0.08) }
+    return nil
+}
+
+private func apiCost(model: String?, usage u: [String: Any]) -> Double {
+    guard let p = apiPrice(model) else { return 0 }
+    var write5m = Double(int(u["cache_creation_input_tokens"])), write1h = 0.0
+    if let cc = u["cache_creation"] as? [String: Any] {
+        write1h = Double(int(cc["ephemeral_1h_input_tokens"]))
+        write5m = Double(int(cc["ephemeral_5m_input_tokens"]))
+    }
+    var usd = Double(int(u["input_tokens"])) * p.input
+        + Double(int(u["output_tokens"])) * p.output
+        + Double(int(u["cache_read_input_tokens"])) * p.cacheRead
+        + write5m * p.input * 1.25 + write1h * p.input * 2
+    if (u["speed"] as? String) == "fast" { usd *= 2 }
+    return usd / 1_000_000
 }
 
 struct RateWindow: Equatable {
@@ -41,7 +92,13 @@ private func num(_ v: Any?) -> Double? {
 private func int(_ v: Any?) -> Int { Int(num(v) ?? 0) }
 
 private let assistantNeedle = Data(#""type":"assistant""#.utf8)
+private let assistantNeedleSpaced = Data(#""type": "assistant""#.utf8)   // pretty-printed JSON
+
+private func isAssistantLine(_ line: Data) -> Bool {
+    line.range(of: assistantNeedle) != nil || line.range(of: assistantNeedleSpaced) != nil
+}
 private let usageNeedle = Data(#""usage""#.utf8)
+private let limitNeedle = Data(#""rate_limit_info""#.utf8)
 
 private let isoFractional: ISO8601DateFormatter = {
     let f = ISO8601DateFormatter()
@@ -127,7 +184,7 @@ enum TranscriptReader {
     }
 
     private static func parse(_ line: Data) -> LastUsage? {
-        guard line.range(of: assistantNeedle) != nil, line.range(of: usageNeedle) != nil,
+        guard isAssistantLine(line), line.range(of: usageNeedle) != nil,
               let o = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
               o["type"] as? String == "assistant",
               (o["isSidechain"] as? Bool) != true,
@@ -158,20 +215,32 @@ final class TodayTokenCounter {
     private var day = Calendar.current.startOfDay(for: Date())
     private var offsets: [String: UInt64] = [:]
     private var remainders: [String: Data] = [:]
-    private var byMessage: [String: TokenTotals] = [:]
+    private var byMessage: [String: (usage: TokenTotals, session: String)] = [:]
+    private var limitHit: LimitHit?
 
-    func scan() -> TokenTotals {
+    func scan() -> TodayStats {
         let start = Calendar.current.startOfDay(for: Date())
         if start != day {
-            day = start; offsets = [:]; remainders = [:]; byMessage = [:]
+            day = start; offsets = [:]; remainders = [:]; byMessage = [:]; limitHit = nil
         }
         for (url, size) in candidates(since: start) { consume(url, size: size, since: start) }
-        var t = TokenTotals()
-        for v in byMessage.values {
-            t.input += v.input; t.output += v.output; t.cacheWrite += v.cacheWrite; t.cacheRead += v.cacheRead
+        var stats = TodayStats()
+        for (v, session) in byMessage.values {
+            stats.totals.input += v.input; stats.totals.output += v.output
+            stats.totals.cacheWrite += v.cacheWrite; stats.totals.cacheRead += v.cacheRead
+            stats.totals.cost += v.cost
+            stats.costBySession[session, default: 0] += v.cost
         }
-        t.messages = byMessage.count
-        return t
+        stats.totals.messages = byMessage.count
+        if let hit = limitHit, hit.resetsAt > Date() { stats.limitHit = hit }
+        return stats
+    }
+
+    /// .../<project>/<session>.jsonl, or .../<project>/<session>/subagents/agent-x.jsonl for subagents.
+    private static func sessionId(for url: URL) -> String {
+        let parent = url.deletingLastPathComponent()
+        if parent.lastPathComponent == "subagents" { return parent.deletingLastPathComponent().lastPathComponent }
+        return url.deletingPathExtension().lastPathComponent
     }
 
     private func candidates(since start: Date) -> [(URL, UInt64)] {
@@ -204,26 +273,41 @@ final class TodayTokenCounter {
 
         var buf = remainders[key] ?? Data()
         buf.append(chunk)
+        let session = Self.sessionId(for: url)
         var lineStart = buf.startIndex
         while let nl = buf[lineStart...].firstIndex(of: 0x0A) {
-            handle(buf[lineStart..<nl], since: start)
+            handle(buf[lineStart..<nl], since: start, session: session)
             lineStart = buf.index(after: nl)
         }
         remainders[key] = lineStart < buf.endIndex ? Data(buf[lineStart...]) : nil
     }
 
-    private func handle(_ line: Data, since start: Date) {
-        guard line.count > 64, line.range(of: assistantNeedle) != nil, line.range(of: usageNeedle) != nil,
+    private func handle(_ line: Data, since start: Date, session: String) {
+        guard line.count > 64 else { return }
+        let hasLimit = line.range(of: limitNeedle) != nil
+        let hasUsage = isAssistantLine(line) && line.range(of: usageNeedle) != nil
+        guard hasLimit || hasUsage,
               let o = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
-              o["type"] as? String == "assistant",
-              let ts = (o["timestamp"] as? String).flatMap(parseISO), ts >= start,
+              let ts = (o["timestamp"] as? String).flatMap(parseISO), ts >= start else { return }
+
+        if hasLimit,
+           let info = (o["apiErrorParams"] as? [String: Any])?["rate_limit_info"] as? [String: Any],
+           (info["status"] as? String) == "rejected", let reset = num(info["resetsAt"]) {
+            let hit = LimitHit(type: (info["rateLimitType"] as? String) ?? "limit",
+                               resetsAt: Date(timeIntervalSince1970: reset), at: ts)
+            if limitHit.map({ hit.at > $0.at }) ?? true { limitHit = hit }
+        }
+
+        guard hasUsage, o["type"] as? String == "assistant",
               let msg = o["message"] as? [String: Any],
               let u = msg["usage"] as? [String: Any] else { return }
         let id = (msg["id"] as? String) ?? (o["uuid"] as? String) ?? UUID().uuidString
         let key = id + "|" + ((o["requestId"] as? String) ?? "")
-        byMessage[key] = TokenTotals(input: int(u["input_tokens"]), output: int(u["output_tokens"]),
-                                     cacheWrite: int(u["cache_creation_input_tokens"]),
-                                     cacheRead: int(u["cache_read_input_tokens"]), messages: 1)
+        let usage = TokenTotals(input: int(u["input_tokens"]), output: int(u["output_tokens"]),
+                                cacheWrite: int(u["cache_creation_input_tokens"]),
+                                cacheRead: int(u["cache_read_input_tokens"]), messages: 1,
+                                cost: apiCost(model: msg["model"] as? String, usage: u))
+        byMessage[key] = (usage, session)
     }
 }
 
@@ -239,6 +323,14 @@ func compactTokens(_ n: Int) -> String {
     case ..<100_000_000: return String(format: "%.1fM", d / 1e6)
     case ..<1_000_000_000: return String(format: "%.0fM", d / 1e6)
     default: return String(format: "%.2fB", d / 1e9)
+    }
+}
+
+func compactDollars(_ usd: Double) -> String {
+    switch usd {
+    case ..<10: return String(format: "$%.2f", usd)
+    case ..<1_000: return String(format: "$%.0f", usd)
+    default: return String(format: "$%.1fk", usd / 1_000)
     }
 }
 

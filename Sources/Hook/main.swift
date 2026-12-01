@@ -39,6 +39,77 @@ fi
 
 func stderr(_ s: String) { FileHandle.standardError.write((s + "\n").data(using: .utf8)!) }
 
+/// Claude's task list: TodoWrite (CLI) sends the whole list; the desktop app's plan tool sends either
+/// the whole list (`items`) or deltas (`advance`, `done`, `start`).
+func applyTaskUpdate(_ name: String, _ input: [String: Any]?, _ s: inout SessionState) {
+    guard let input else { return }
+    func items(_ raw: [[String: Any]]) -> [TaskItem] {
+        raw.compactMap { t in
+            guard let c = (t["content"] as? String)?.nilIfBlank else { return nil }
+            return TaskItem(content: c.oneLine(max: 80), status: (t["status"] as? String) ?? "pending",
+                            activeForm: (t["activeForm"] as? String)?.nilIfBlank?.oneLine(max: 80))
+        }
+    }
+    if name == "TodoWrite", let todos = input["todos"] as? [[String: Any]] {
+        s.tasks = items(todos)
+        return
+    }
+    guard name.hasSuffix("update_plan") else { return }
+    if let raw = input["items"] as? [[String: Any]] {
+        s.tasks = items(raw)
+        return
+    }
+    guard var tasks = s.tasks, !tasks.isEmpty else { return }
+    if (input["advance"] as? Bool) == true {
+        if let i = tasks.firstIndex(where: { $0.status == "in_progress" }) {
+            tasks[i].status = "completed"
+            if let j = tasks[(i + 1)...].firstIndex(where: { $0.status == "pending" }) { tasks[j].status = "in_progress" }
+        } else if let j = tasks.firstIndex(where: { $0.status == "pending" }) {
+            tasks[j].status = "in_progress"
+        }
+    }
+    for n in (input["done"] as? [Int]) ?? [] where n >= 1 && n <= tasks.count { tasks[n - 1].status = "completed" }
+    if let n = input["start"] as? Int, n >= 1, n <= tasks.count { tasks[n - 1].status = "in_progress" }
+    s.tasks = tasks
+}
+
+/// Lines added/removed by a successful edit. Prefers the exact patch Claude Code reports.
+func editDelta(_ name: String, _ input: [String: Any]?, _ response: Any?) -> (added: Int, removed: Int) {
+    if let r = response as? [String: Any], let patch = r["structuredPatch"] as? [[String: Any]], !patch.isEmpty {
+        var a = 0, d = 0
+        for hunk in patch {
+            for line in (hunk["lines"] as? [String]) ?? [] {
+                if line.hasPrefix("+") { a += 1 } else if line.hasPrefix("-") { d += 1 }
+            }
+        }
+        return (a, d)
+    }
+    guard let input else { return (0, 0) }
+    switch name {
+    case "Edit":
+        return lineDelta(old: input["old_string"] as? String ?? "", new: input["new_string"] as? String ?? "")
+    case "MultiEdit":
+        var a = 0, d = 0
+        for e in (input["edits"] as? [[String: Any]]) ?? [] {
+            let x = lineDelta(old: e["old_string"] as? String ?? "", new: e["new_string"] as? String ?? "")
+            a += x.added; d += x.removed
+        }
+        return (a, d)
+    case "Write":
+        let c = input["content"] as? String ?? ""
+        return (c.isEmpty ? 0 : c.components(separatedBy: "\n").count, 0)
+    default:
+        return (0, 0)
+    }
+}
+
+/// "**Done.** Fixed `auth`" -> "Done. Fixed auth"
+func plainText(_ s: String) -> String {
+    var t = s
+    for token in ["**", "__", "`", "### ", "## ", "# "] { t = t.replacingOccurrences(of: token, with: "") }
+    return t
+}
+
 // MARK: - hook event
 
 func runEvent() {
@@ -78,6 +149,7 @@ func runEvent() {
     if let v = obj["cwd"] as? String { s.cwd = v }
     if let v = obj["transcript_path"] as? String { s.transcriptPath = v }
     if let v = obj["permission_mode"] as? String { s.permissionMode = v }
+    if let v = (obj["effort"] as? [String: Any])?["level"] as? String { s.effort = v }
     s.event = event
 
     let toolName = obj["tool_name"] as? String
@@ -103,20 +175,35 @@ func runEvent() {
         s.tool = nil; s.detail = nil; s.message = nil; s.subagents = 0; s.turnStartedAt = nil
         if let m = obj["model"] as? String { s.model = m }
         if let t = (obj["session_title"] as? String)?.nilIfBlank { s.title = t }
+        if let source = obj["source"] as? String, source == "startup" || source == "clear" {
+            s.tasks = nil; s.linesAdded = nil; s.linesRemoved = nil; s.sessionTools = nil
+            s.turnTools = nil; s.lastMessage = nil
+        }
     case "UserPromptSubmit":
         set(.thinking)
         s.turnStartedAt = now
         s.tool = nil; s.detail = nil; s.message = nil; s.lastTurnSeconds = nil
+        s.turnTools = 0
     case "PreToolUse":
         set(.tool)
         s.tool = toolName
         s.detail = describeTool(toolName ?? "", toolInput)
         s.message = nil
         if s.turnStartedAt == nil { s.turnStartedAt = now }
+        s.turnTools = (s.turnTools ?? 0) + 1
+        s.sessionTools = (s.sessionTools ?? 0) + 1
+        applyTaskUpdate(toolName ?? "", toolInput, &s)
     case "PostToolUse", "PostToolUseFailure", "PermissionDenied":
         set(.thinking)
         s.tool = nil; s.detail = nil
         s.message = event == "PostToolUse" ? nil : (event == "PermissionDenied" ? "denied" : "tool failed")
+        if event == "PostToolUse", let name = toolName {
+            let d = editDelta(name, toolInput, obj["tool_response"])
+            if d.added + d.removed > 0 {
+                s.linesAdded = (s.linesAdded ?? 0) + d.added
+                s.linesRemoved = (s.linesRemoved ?? 0) + d.removed
+            }
+        }
     case "PermissionRequest":
         set(.waiting)
         s.tool = toolName
@@ -139,6 +226,9 @@ func runEvent() {
     case "Stop":
         set(.done)
         s.message = nil
+        if let m = (obj["last_assistant_message"] as? String)?.nilIfBlank {
+            s.lastMessage = plainText(m).oneLine(max: 160)
+        }
         endTurn()
     case "StopFailure":
         set(.error)

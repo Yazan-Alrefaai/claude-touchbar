@@ -12,6 +12,11 @@ if arguments.contains("--snapshot") {
     exit(0)
 }
 
+if arguments.contains("--parse-usage") {
+    print(Diagnostics.parseUsage(FileHandle.standardInput.readDataToEndOfFile()))
+    exit(0)
+}
+
 // Testing aid: `ClaudeTouchBar --post details|hide|present` pokes the running instance.
 if let i = arguments.firstIndex(of: "--post"), i + 1 < arguments.count {
     DistributedNotificationCenter.default().postNotificationName(debugNotification, object: arguments[i + 1],
